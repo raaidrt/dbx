@@ -26,7 +26,10 @@ CONF="$CONF_DIR/config"
 KC_SERVICE="dbx"
 KC_TS_ACCOUNT="tailscale-api-key"
 TS_API="https://api.tailscale.com/api/v2"
-REX_APP_CLI="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+# The Rex app bundles the CLI matching the app. The copy under Application
+# Support/.../Versions/Current can be a stale build left behind by an update.
+REX_BUNDLED_CLI="/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+REX_PORT=7297   # boxes' Rex tailnet listener (railway-devbox entrypoint)
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 DBX_IMAGE_REPO="${DBX_IMAGE_REPO:-ghcr.io/raaidrt/railway-devbox}"
@@ -63,9 +66,9 @@ with_timeout() { # secs cmd... (macOS has no timeout(1))
 }
 
 rex_cli() {
-  if [[ -n "$DBX_REX" && -x "$DBX_REX" ]]; then printf '%s' "$DBX_REX"
+  if [[ -x "$REX_BUNDLED_CLI" ]]; then printf '%s' "$REX_BUNDLED_CLI"
+  elif [[ -n "$DBX_REX" && -x "$DBX_REX" ]]; then printf '%s' "$DBX_REX"
   elif command -v rex >/dev/null 2>&1; then command -v rex
-  elif [[ -x "$REX_APP_CLI" ]]; then printf '%s' "$REX_APP_CLI"
   else return 1; fi
 }
 
@@ -243,37 +246,60 @@ cmd_create() {
 }
 
 # ---------------------------------------------------------------- rex
-# Save the box as a Rex host (so it shows up in Rex everywhere your home syncs).
-rex_save_host() {
-  local box=$1 rex
-  rex="$(rex_cli)" || { info "${Y}Rex CLI not found; run dbx setup${N}"; return 1; }
-  "$rex" hosts list --json 2>/dev/null \
-    | jq -e --arg l "$box" '.hosts[] | select((.host.label | ascii_downcase) == $l)' >/dev/null && return 0
-  "$rex" hosts add "$box" "ssh://dev@$box" --icon globe >/dev/null 2>&1 || { info "${Y}couldn't add $box to Rex hosts${N}"; return 1; }
+# How Rex reaches a box: its tailnet listener (http://<box>:7297, needs a box
+# image from d0ed811 on), then ssh:// (Rex forwards a unix socket over SSH,
+# which Tailscale SSH doesn't carry, so this one usually fails).
+rex_endpoints() { printf '%s\n' "http://$1:$REX_PORT" "ssh://dev@$1"; }
+rex_reachable() { # box -> 0 if its Rex tailnet listener answers
+  local code; code="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "http://$1:$REX_PORT/api/control" 2>/dev/null || true)"
+  [[ "$code" == 426 || "$code" == 401 || "$code" == 403 ]]
 }
 
-# Open a Rex window on the box. Prefer a session on the box's own Rex server
-# (it survives your laptop sleeping). The running Rex app only knows hosts it
-# loaded itself (a host added with `rex hosts add` may need a Rex relaunch), so
-# fall back to a session on this Mac whose first tab is `ssh <box>`.
+# Save the box as a Rex host on this Mac's server (used by `rex -S <box>`).
+rex_save_host() {
+  local box=$1 rex cur want args=()
+  rex="$(rex_cli)" || { info "${Y}Rex CLI not found; install the Rex app${N}"; return 1; }
+  want="$(rex_endpoints "$box" | paste -sd, -)"
+  cur="$("$rex" hosts list --json 2>/dev/null | jq -r --arg l "$box" \
+          '[.hosts[] | select((.host.label | ascii_downcase) == $l) | .host.endpoints | join(",")][0] // empty')"
+  [[ "$cur" == "$want" ]] && return 0
+  local e; while IFS= read -r e; do args+=(--endpoint "$e"); done < <(rex_endpoints "$box")
+  if [[ -n "$cur" ]]; then
+    "$rex" hosts edit "$box" "${args[@]}" >/dev/null 2>&1 || { info "${Y}couldn't update Rex host $box${N}"; return 1; }
+  else
+    "$rex" hosts add "$box" "http://$box:$REX_PORT" "ssh://dev@$box" --icon globe >/dev/null 2>&1 || { info "${Y}couldn't add Rex host $box${N}"; return 1; }
+  fi
+}
+
+# Open a Rex window on the box.
+# The Rex app's sidebar keeps its own host list, which only the app's
+# "Add Host" (globe) button changes: hosts saved with `rex hosts add` or
+# init.lua never show up there, and Rex's AppleScript can't add one. So:
+#   1. if you added the box in the app, open a session that runs on the box;
+#   2. otherwise open a session on this Mac whose first tab is `ssh <box>`,
+#      and say what to add in the app (copied to the clipboard).
 rex_open() {
-  local box=$1 label err
-  for label in "$box" "dev@$box"; do
+  local box=$1 label err url="http://$1:$REX_PORT"
+  for label in "$box" "dev@$box" "$url"; do
     if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
                 -e 'new session named (item 1 of argv) on (item 2 of argv)' -e 'end tell' -e 'end run' \
                 "$box" "$label" 2>&1)"; then
-      info "opened a Rex session on $box (running on the box)"; return 0
+      info "opened a Rex session on $box (it runs on the box)"; return 0
     fi
-    [[ "$err" == *"doesn't have that host"* ]] || break   # a real error: don't retry
+    [[ "$err" == *"doesn't have that host"* ]] || break   # a real error: stop trying
   done
-  if [[ "$err" == *"doesn't have that host"* ]]; then
-    if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
+  if [[ "$err" == *"doesn't have that host"* ]] && err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
                 -e 'new session named (item 1 of argv) running ("ssh " & (item 1 of argv))' -e 'end tell' -e 'end run' \
                 "$box" 2>&1)"; then
-      info "opened a Rex session on this Mac, ssh'd into $box"
-      info "${D}(relaunch Rex once to get sessions that run on the box itself)${N}"
-      return 0
+    info "opened a Rex session on this Mac, ssh'd into $box"
+    if rex_reachable "$box"; then
+      printf '%s' "$url" | pbcopy 2>/dev/null || true
+      info "${Y}For sessions that run on the box (they survive your Mac sleeping), add it to Rex once:${N}"
+      info "${Y}  Rex sidebar > globe button (Add Host) > paste: $url   (copied to your clipboard)${N}"
+    else
+      info "${D}($box's Rex isn't reachable on :$REX_PORT yet; boxes built before railway-devbox d0ed811 need a redeploy)${N}"
     fi
+    return 0
   fi
   info "${Y}couldn't open Rex: $err${N}"
   [[ "$err" == *"-1743"* || "$err" == *"Not authorized"* ]] \
@@ -375,7 +401,13 @@ cmd_healthcheck() {
   for t in railway tailscale jq ssh curl osascript security column; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
   [[ -z "$missing" ]] && ok "railway, tailscale, jq, ssh, curl" || bad "missing:$missing"
   if rex="$(rex_cli)"; then
-    if "$rex" hosts list --json >/dev/null 2>&1; then ok "Rex CLI works ($rex)"; else bad "Rex CLI can't reach its local server (is the Rex app running?)"; fi
+    if "$rex" hosts list --json >/dev/null 2>&1; then
+      ok "Rex CLI works ($("$rex" version 2>/dev/null | head -1))"
+      local sv cv; sv="$("$rex" server status 2>/dev/null | awk '/^version:/ {print $2}')"; cv="$("$rex" version 2>/dev/null | awk 'NR==1 {print $2}')"
+      if [[ -n "$sv" && -n "$cv" && "$sv" != "$cv" ]]; then
+        warn "this Mac's Rex server is $sv but the app ships $cv; restart it: \"$rex\" server stop && \"$rex\" server start (ends local sessions)"
+      fi
+    else bad "Rex CLI can't reach its local server (is the Rex app running?)"; fi
   else bad "Rex CLI not found (install the Rex app)"; fi
 
   echo "${B}railway${N}"
