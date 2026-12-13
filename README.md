@@ -18,5 +18,6 @@ Run the same command again to update. `~/.local/share/dbx/install.sh --uninstall
 dbx healthcheck              # is everything set up? if not, run dbx setup
 dbx list
 dbx create foo [--browser]   # box "devbox-foo", opens a Rex session when ready
+dbx rex foo                  # open a Rex window on devbox-foo
 dbx delete foo
 ```

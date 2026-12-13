@@ -6,6 +6,7 @@
 #   dbx list                  list devboxes (template projects and the boxes they spawned)
 #   dbx create <name> [--browser] [--no-open] [--timeout SECS]
 #                             new box "devbox-<name>" from your template, then open a Rex session on it
+#   dbx rex <name>            open a Rex window on a box
 #   dbx delete <name> [-y]    delete a box
 #
 # Credentials:
@@ -179,7 +180,7 @@ cmd_create() {
       --browser) browser=1; shift ;;
       --no-open) open=0; shift ;;
       --timeout) timeout="${2:?}"; shift 2 ;;
-      -h|--help) sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
+      -h|--help) sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
       -*) die "unknown option $1" ;;
       *) [[ -z "$input" ]] || die "one name only"; input="$1"; shift ;;
     esac
@@ -233,25 +234,65 @@ cmd_create() {
   done
   info "${G}$box is ready${N} after $(( SECONDS - start ))s"
 
-  if rex="$(rex_cli)"; then
-    if ! "$rex" hosts list --json 2>/dev/null | jq -e --arg l "$box" '.hosts[] | select((.host.label | ascii_downcase) == $l)' >/dev/null; then
-      "$rex" hosts add "$box" "ssh://dev@$box" --icon globe >/dev/null || info "${Y}couldn't add $box to Rex hosts${N}"
-    fi
-    if ((open)); then
-      if osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' -e 'new session on (item 1 of argv)' \
-                   -e 'end tell' -e 'end run' "$box" >/dev/null 2>&1; then
-        info "opened a Rex session on $box"
-      else
-        info "${Y}couldn't open a Rex session automatically; in Rex, pick host $box (or: rex -S $box session new)${N}"
-      fi
-    fi
-  else
-    info "${Y}Rex CLI not found; run dbx setup${N}"
-  fi
+  rex_save_host "$box"
+  ((open)) && { rex_open "$box" || true; }
   echo "$box"
   echo "ssh:   ssh $box"
   ((browser)) && echo "noVNC: https://$box.$(tailscale status --json | jq -r .MagicDNSSuffix)/"
   return 0
+}
+
+# ---------------------------------------------------------------- rex
+# Save the box as a Rex host (so it shows up in Rex everywhere your home syncs).
+rex_save_host() {
+  local box=$1 rex
+  rex="$(rex_cli)" || { info "${Y}Rex CLI not found; run dbx setup${N}"; return 1; }
+  "$rex" hosts list --json 2>/dev/null \
+    | jq -e --arg l "$box" '.hosts[] | select((.host.label | ascii_downcase) == $l)' >/dev/null && return 0
+  "$rex" hosts add "$box" "ssh://dev@$box" --icon globe >/dev/null 2>&1 || { info "${Y}couldn't add $box to Rex hosts${N}"; return 1; }
+}
+
+# Open a Rex window on the box. Prefer a session on the box's own Rex server
+# (it survives your laptop sleeping). The running Rex app only knows hosts it
+# loaded itself (a host added with `rex hosts add` may need a Rex relaunch), so
+# fall back to a session on this Mac whose first tab is `ssh <box>`.
+rex_open() {
+  local box=$1 label err
+  for label in "$box" "dev@$box"; do
+    if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
+                -e 'new session named (item 1 of argv) on (item 2 of argv)' -e 'end tell' -e 'end run' \
+                "$box" "$label" 2>&1)"; then
+      info "opened a Rex session on $box (running on the box)"; return 0
+    fi
+    [[ "$err" == *"doesn't have that host"* ]] || break   # a real error: don't retry
+  done
+  if [[ "$err" == *"doesn't have that host"* ]]; then
+    if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
+                -e 'new session named (item 1 of argv) running ("ssh " & (item 1 of argv))' -e 'end tell' -e 'end run' \
+                "$box" 2>&1)"; then
+      info "opened a Rex session on this Mac, ssh'd into $box"
+      info "${D}(relaunch Rex once to get sessions that run on the box itself)${N}"
+      return 0
+    fi
+  fi
+  info "${Y}couldn't open Rex: $err${N}"
+  [[ "$err" == *"-1743"* || "$err" == *"Not authorized"* ]] \
+    && info "${Y}allow it in System Settings > Privacy & Security > Automation: your terminal app > Rex${N}"
+  return 1
+}
+
+cmd_rex() {
+  local input="${1:-}" box st
+  [[ -n "$input" && $# -eq 1 ]] || die "usage: dbx rex <name>"
+  box="$(box_name "$input")" || exit 1
+  st="$(ts_state "$box")"
+  if [[ "$st" != online ]]; then
+    local alt; alt="$(ts_peers | awk -F'\t' -v n="$box" '$2=="true" && $1 ~ "^"n"-[0-9]+$" {print $1; exit}')"
+    [[ -n "$alt" ]] || die "$box isn't online on the tailnet (dbx list)"
+    info "${Y}$box is on the tailnet as $alt; using that${N}"; box="$alt"
+  fi
+  rex_save_host "$box" || true
+  rex_open "$box"
 }
 
 # ---------------------------------------------------------------- delete
@@ -536,11 +577,12 @@ cmd_setup() {
 
 # ---------------------------------------------------------------- main
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0   # sourced (tests): define functions only
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
 case "${1:-}" in
   list|ls)          shift; cmd_list "$@" ;;
   create|new)       shift; cmd_create "$@" ;;
   delete|rm)        shift; cmd_delete "$@" ;;
+  rex|open)         shift; cmd_rex "$@" ;;
   setup)            shift; cmd_setup "$@" ;;
   healthcheck|doctor) shift; cmd_healthcheck "$@" ;;
   ""|-h|--help|help) usage ;;
