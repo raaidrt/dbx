@@ -7,16 +7,28 @@ CLI's own login, so it keeps no Railway token.
 Boxes come from your Railway templates of the `railway-devbox` images: one
 Railway project per box, named `devbox-<name>`, which is also its tailnet name.
 
-## Install
+## Install (macOS only)
 
-Needs: the Railway CLI and jq (`brew install railway jq`), the Tailscale app
-(logged in, MagicDNS on), and the Rex app.
+Needs: the Railway CLI and jq (the installer offers to `brew install` them), the
+Tailscale app (logged in, MagicDNS on), and the Rex app.
 
 ```sh
-git clone https://github.com/raaidrt/dbx ~/dbx
-ln -s ~/dbx/dbx ~/.local/bin/dbx   # any directory on your PATH
+gh repo clone raaidrt/dbx ~/dbx && ~/dbx/install.sh
 dbx setup
 ```
+
+Or without cloning first (the installer clones into `~/.local/share/dbx` with `gh`,
+since the repo is private):
+
+```sh
+gh api repos/raaidrt/dbx/contents/install.sh -H 'Accept: application/vnd.github.raw' | bash
+```
+
+The installer links `~/.local/bin/dbx` to the script in the clone (set
+`DBX_BIN_DIR` to put it elsewhere), says so if that directory isn't on your
+`PATH`, and changes nothing else. Run it again to update (it pulls the clone it
+manages; for your own clone, `git pull`). `install.sh --uninstall` removes the
+command and leaves your settings.
 
 ## Commands
 
