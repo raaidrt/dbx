@@ -1,0 +1,48 @@
+# dbx
+
+Create, list and delete [railway-devbox](https://github.com/raaidrt/railway-devbox)
+boxes from a Mac, and open a Rex session on a new box. `dbx` uses the Railway
+CLI's own login, so it keeps no Railway token.
+
+Boxes come from your Railway templates of the `railway-devbox` images: one
+Railway project per box, named `devbox-<name>`, which is also its tailnet name.
+
+## Install
+
+Needs: the Railway CLI and jq (`brew install railway jq`), the Tailscale app
+(logged in, MagicDNS on), and the Rex app.
+
+```sh
+git clone https://github.com/raaidrt/dbx ~/dbx
+ln -s ~/dbx/dbx ~/.local/bin/dbx   # any directory on your PATH
+dbx setup
+```
+
+## Commands
+
+```sh
+dbx setup          # once: Railway login, find templates, SSH config, Rex, optional Tailscale API token
+dbx healthcheck    # anything missing or expired? (exit 1 -> run dbx setup again)
+dbx list
+dbx create foo [--browser]   # project + box "devbox-foo", waits for SSH, opens a Rex session
+dbx delete foo
+```
+
+- **Unique names.** `dbx create` refuses a name that is already a box, a Railway
+  project, or a tailnet device (online or offline), and asks for another.
+  With a Tailscale API token it can remove a stale offline device holding the name.
+- **No per-box host setup.** `dbx setup` adds one `Host devbox-*` block to
+  `~/.ssh/config` (`User dev`, no host-key pinning: Tailscale already
+  authenticates the box, and a recreated box reuses its name with a new host
+  key). The Mac's Tailscale app resolves box names with MagicDNS, so no
+  `ProxyCommand` is needed. `dbx create` adds the box to Rex's hosts
+  (`rex hosts add`) and `dbx delete` removes it.
+- **Where settings live.** Template codes etc.: `~/.config/dbx/config`. The
+  optional Tailscale API token (create it at admin console -> Settings -> Keys;
+  it expires after at most 90 days, and `healthcheck` will notice) lives in the
+  login Keychain under service `dbx`. Box secrets stay in your Railway templates;
+  `healthcheck` checks they are filled in without reading them out.
+- **Deleting** a template box deletes its Railway project. If your Railway account
+  uses 2FA, the Railway CLI asks for a code.
+- **Image repo.** `dbx` looks for templates that deploy
+  `ghcr.io/raaidrt/railway-devbox:{base,browser}`; set `DBX_IMAGE_REPO` to use another.

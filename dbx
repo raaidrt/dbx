@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+# dbx: manage Railway devboxes from your laptop (macOS).
+#
+#   dbx setup                 one-time setup: Railway login, templates, SSH config, Rex, optional Tailscale API key
+#   dbx healthcheck           check that everything dbx needs is in place
+#   dbx list                  list devboxes (template projects and the boxes they spawned)
+#   dbx create <name> [--browser] [--no-open] [--timeout SECS]
+#                             new box "devbox-<name>" from your template, then open a Rex session on it
+#   dbx delete <name> [-y]    delete a box
+#
+# Credentials:
+#   - Railway: the Railway CLI's own login (`railway login`); dbx keeps no Railway token.
+#   - Tailscale (optional): an API access token in the macOS Keychain
+#     (service "dbx", account "tailscale-api-key"). Never written to a file.
+#   - Box secrets (GH_TOKEN, OPENROUTER_API_KEY, TS_AUTHKEY_*...) live in your
+#     Railway templates; dbx only checks that they are filled in.
+# Non-secret settings: ~/.config/dbx/config
+#
+# Written for macOS's bash 3.2.
+# shellcheck disable=SC2015,SC2016,SC2088  # ok/info always succeed; GraphQL $vars; literal ~ in messages
+set -euo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dbx"
+CONF="$CONF_DIR/config"
+KC_SERVICE="dbx"
+KC_TS_ACCOUNT="tailscale-api-key"
+TS_API="https://api.tailscale.com/api/v2"
+REX_APP_CLI="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+
+DBX_IMAGE_REPO="${DBX_IMAGE_REPO:-ghcr.io/raaidrt/railway-devbox}"
+DBX_TEMPLATE_BASE="${DBX_TEMPLATE_BASE:-}" DBX_TEMPLATE_BROWSER="${DBX_TEMPLATE_BROWSER:-}"
+DBX_WORKSPACE="${DBX_WORKSPACE:-}" DBX_REX="${DBX_REX:-}"
+# shellcheck source=/dev/null
+[[ -f "$CONF" ]] && . "$CONF"
+
+if [[ -t 1 ]]; then B=$'\033[1m' G=$'\033[32m' R=$'\033[31m' Y=$'\033[33m' D=$'\033[2m' N=$'\033[0m'; else B="" G="" R="" Y="" D="" N=""; fi
+info() { printf '%s\n' "$*" >&2; }
+die()  { printf '%sdbx: %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+ask()  { local a; read -r -p "$1 [y/N] " a </dev/tty; [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]; }
+
+# The Railway CLI picks up railway.toml/links from the current directory, so
+# run it from a private scratch dir (this is also where `init` links a project).
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/dbx.XXXXXX")"
+trap 'rm -rf "$TMPD"' EXIT
+rw() { (cd "$TMPD" && railway "$@"); }
+gql() { # query [variables-json]
+  local out vars="${2:-}"
+  [[ -n "$vars" ]] || vars='{}'
+  out="$(rw api "$1" --variables "$vars" 2>/dev/null)" || return 1
+  jq -e '.errors | not' >/dev/null <<<"$out" || { info "${D}railway api: $(jq -c '[.errors[].message]' <<<"$out")${N}"; return 1; }
+  jq -c '.data' <<<"$out"
+}
+
+with_timeout() { # secs cmd... (macOS has no timeout(1))
+  local t=$1; shift
+  "$@" & local p=$!
+  ( sleep "$t"; kill "$p" 2>/dev/null ) & local w=$!
+  local rc=0; { wait "$p"; } 2>/dev/null || rc=$?
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true
+  return $rc
+}
+
+rex_cli() {
+  if [[ -n "$DBX_REX" && -x "$DBX_REX" ]]; then printf '%s' "$DBX_REX"
+  elif command -v rex >/dev/null 2>&1; then command -v rex
+  elif [[ -x "$REX_APP_CLI" ]]; then printf '%s' "$REX_APP_CLI"
+  else return 1; fi
+}
+
+save_config() {
+  mkdir -p "$CONF_DIR"
+  {
+    echo "# dbx settings (no secrets). Written by dbx setup."
+    printf 'DBX_IMAGE_REPO=%q\n' "$DBX_IMAGE_REPO"
+    printf 'DBX_TEMPLATE_BASE=%q\n' "$DBX_TEMPLATE_BASE"
+    printf 'DBX_TEMPLATE_BROWSER=%q\n' "$DBX_TEMPLATE_BROWSER"
+    printf 'DBX_WORKSPACE=%q\n' "$DBX_WORKSPACE"
+    printf 'DBX_REX=%q\n' "$DBX_REX"
+  } >"$CONF"
+}
+
+# ---------------------------------------------------------------- names
+box_name() { # user input -> devbox-<name>, or fail
+  local n; n="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  n="${n#devbox-}"
+  [[ "$n" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || { info "invalid name '$1': use letters, digits and dashes"; return 1; }
+  (( ${#n} <= 56 )) || { info "name too long (max 56 characters after devbox-)"; return 1; }
+  printf 'devbox-%s' "$n"
+}
+sanitize() { # same rule the box's entrypoint uses for its tailnet name
+  local s; s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | cut -c1-63)"
+  printf '%s' "${s%-}"
+}
+
+# ---------------------------------------------------------------- tailscale
+ts_peers() { # -> lines: name<TAB>online(true/false)
+  tailscale status --json 2>/dev/null | jq -r '
+    [(.Self // empty), ((.Peer // {}) | to_entries[].value)][]
+    | [((.DNSName // "") | split(".")[0]), (.Online // false)] | @tsv' || true
+}
+ts_state() { # name -> online | offline | absent
+  local st; st="$(ts_peers | awk -F'\t' -v n="$1" '$1==n {print ($2=="true" ? "online" : "offline"); exit}')"
+  printf '%s' "${st:-absent}"
+}
+ts_token() { security find-generic-password -s "$KC_SERVICE" -a "$KC_TS_ACCOUNT" -w 2>/dev/null; }
+ts_api() { # METHOD path [extra curl args] (token passed via fd, not argv)
+  local m=$1 p=$2 tok; shift 2
+  tok="$(ts_token)" || return 1
+  curl -fsS -X "$m" -H @<(printf 'Authorization: Bearer %s\n' "$tok") "$@" "$TS_API$p"
+}
+ts_device_id() { # name -> device id (needs API token)
+  ts_api GET "/tailnet/-/devices" 2>/dev/null \
+    | jq -r --arg n "$1" '.devices[] | select((.name | split(".")[0]) == $n) | (.nodeId // .id)' | head -1
+}
+
+# ---------------------------------------------------------------- inventory
+# One JSON object per box: {name, kind: template|spawned, image, status, project, projectId, serviceId, parent}
+inventory() {
+  local projects pid pname data
+  projects="$(rw list --json 2>/dev/null)" || die "railway list failed; run: dbx healthcheck"
+  jq -r '.[] | select(.deletedAt == null)
+         | select([.services.edges[].node.name] | any(test("railway-devbox:|^devbox-")))
+         | [.id, .name] | @tsv' <<<"$projects" |
+  while IFS=$'\t' read -r pid pname; do
+    data="$(gql 'query($id: String!) { project(id: $id) { environments { edges { node { name serviceInstances { edges { node {
+                   serviceName serviceId source { image } latestDeployment { status } } } } } } } } }' \
+              "$(jq -nc --arg id "$pid" '{id: $id}')")" || continue
+    jq -c --arg pid "$pid" --arg pname "$pname" --arg repo "$DBX_IMAGE_REPO" --arg san "$(sanitize "$pname")" '
+      .project.environments.edges[].node.serviceInstances.edges[].node
+      | select((.source.image // "") | startswith($repo + ":"))
+      | (.serviceName | startswith("devbox-")) as $spawned
+      | {name: (if $spawned then .serviceName else $san end),
+         kind: (if $spawned then "spawned" else "template" end),
+         image: (.source.image | split(":")[1]),
+         status: (.latestDeployment.status // "NONE"),
+         project: $pname, projectId: $pid, serviceId: .serviceId,
+         parent: (if $spawned then $san else null end)}' <<<"$data"
+  done
+}
+
+# Why is this box name unavailable? Prints a reason, or nothing if it's free.
+name_taken() {
+  local box=$1 inv=$2 st
+  if jq -e --arg n "$box" 'select(.name == $n)' >/dev/null <<<"$inv"; then echo "a devbox named $box already exists"; return; fi
+  if rw list --json 2>/dev/null | jq -e --arg n "$box" '.[] | select(.deletedAt == null and .name == $n)' >/dev/null; then
+    echo "a Railway project named $box already exists"; return
+  fi
+  st="$(ts_state "$box")"
+  case "$st" in
+    online)  echo "an online tailnet device is already named $box" ;;
+    offline) echo "an offline tailnet device still holds the name $box" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- list
+cmd_list() {
+  local inv peers
+  inv="$(inventory)"
+  [[ -n "$inv" ]] || { info "no devboxes"; return 0; }
+  peers="$(ts_peers | jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): (.[1] == "true")}) | add // {}')"
+  { printf 'NAME\tTYPE\tIMAGE\tRAILWAY\tTAILNET\tPROJECT\n'
+    # A box whose name was taken by a stale device runs as <name>-1, -2...
+    jq -r --argjson p "$peers" '
+      .name as $n
+      | ([$p | to_entries[] | select(.value and (.key | test("^" + $n + "(-[0-9]+)?$")))] | first) as $on
+      | [$n, .kind, .image, .status,
+         (if $on then (if $on.key == $n then "online" else "online as \($on.key)" end)
+          elif $p[$n] == false then "offline" else "-" end),
+         .project] | @tsv' <<<"$inv"
+  } | column -t -s $'\t'
+}
+
+# ---------------------------------------------------------------- create
+cmd_create() {
+  local input="" browser=0 open=1 timeout=900 box reason inv code pid out start st rex
+  while (($#)); do
+    case "$1" in
+      --browser) browser=1; shift ;;
+      --no-open) open=0; shift ;;
+      --timeout) timeout="${2:?}"; shift 2 ;;
+      -h|--help) sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z "$input" ]] || die "one name only"; input="$1"; shift ;;
+    esac
+  done
+  [[ -n "$input" ]] || die "usage: dbx create <name> [--browser] [--no-open] [--timeout SECS]"
+  if ((browser)); then code="$DBX_TEMPLATE_BROWSER"; else code="$DBX_TEMPLATE_BASE"; fi
+  [[ -n "$code" ]] || die "no template configured; run: dbx setup"
+
+  inv="$(inventory)"
+  while :; do
+    if box="$(box_name "$input")"; then
+      reason="$(name_taken "$box" "$inv")"
+      [[ -z "$reason" ]] && break
+      info "${Y}name unavailable: $reason${N}"
+      if [[ "$reason" == *"offline tailnet device"* ]] && ts_token >/dev/null && [[ -r /dev/tty ]] \
+         && ask "Remove that stale offline device from the tailnet and use $box?"; then
+        local did; did="$(ts_device_id "$box")"
+        if [[ -n "$did" ]] && ts_api DELETE "/device/$did" >/dev/null; then info "removed stale device"; break; fi
+        info "couldn't remove it (remove it at https://login.tailscale.com/admin/machines)"
+      fi
+    fi
+    [[ -r /dev/tty ]] || die "pick another name"
+    read -r -p "Another name (blank to cancel): " input </dev/tty
+    [[ -n "$input" ]] || die "cancelled"
+  done
+
+  info "${B}creating $box${N} ($( ((browser)) && echo browser || echo base ) template $code)"
+  local init_args=(init --name "$box" --json)
+  [[ -n "$DBX_WORKSPACE" ]] && init_args+=(--workspace "$DBX_WORKSPACE")
+  out="$(rw "${init_args[@]}")" || die "railway init failed"
+  pid="$(jq -r '.id // .projectId // .project.id // empty' <<<"$out" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || pid="$(rw list --json | jq -r --arg n "$box" '[.[] | select(.name == $n and .deletedAt == null)] | sort_by(.createdAt) | last | .id // empty')"
+  [[ -n "$pid" ]] || die "created project $box but couldn't find its id; check the Railway dashboard"
+  rw deploy -t "$code" || die "template deploy failed; project $box was created: dbx delete ${box#devbox-}"
+
+  info "waiting for $box on the tailnet (up to ${timeout}s)..."
+  start=$SECONDS st=""
+  while [[ "$(ts_state "$box")" != online ]]; do
+    local now; now="$(gql 'query($id: String!) { project(id: $id) { environments { edges { node { serviceInstances { edges { node { latestDeployment { status } } } } } } } } }' \
+                        "$(jq -nc --arg id "$pid" '{id: $id}')" \
+                  | jq -r '[.project.environments.edges[].node.serviceInstances.edges[].node.latestDeployment.status // "PENDING"] | first // "PENDING"' 2>/dev/null || echo UNKNOWN)"
+    [[ "$now" != "$st" ]] && { info "  railway: $now"; st="$now"; }
+    case "$now" in FAILED|CRASHED) die "deployment $now; see the Railway logs (dbx delete ${box#devbox-} to clean up)" ;; esac
+    (( SECONDS - start < timeout )) || die "timed out; the box may still be starting (dbx list)"
+    sleep 5
+  done
+  info "on the tailnet after $(( SECONDS - start ))s; waiting for SSH..."
+  until with_timeout 30 ssh -n "${SSH_OPTS[@]}" "dev@$box" true >/dev/null 2>&1; do
+    (( SECONDS - start < timeout )) || die "$box is on the tailnet but SSH never logged in within ${timeout}s"
+    sleep 5
+  done
+  info "${G}$box is ready${N} after $(( SECONDS - start ))s"
+
+  if rex="$(rex_cli)"; then
+    if ! "$rex" hosts list --json 2>/dev/null | jq -e --arg l "$box" '.hosts[] | select((.host.label | ascii_downcase) == $l)' >/dev/null; then
+      "$rex" hosts add "$box" "ssh://dev@$box" --icon globe >/dev/null || info "${Y}couldn't add $box to Rex hosts${N}"
+    fi
+    if ((open)); then
+      if osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' -e 'new session on (item 1 of argv)' \
+                   -e 'end tell' -e 'end run' "$box" >/dev/null 2>&1; then
+        info "opened a Rex session on $box"
+      else
+        info "${Y}couldn't open a Rex session automatically; in Rex, pick host $box (or: rex -S $box session new)${N}"
+      fi
+    fi
+  else
+    info "${Y}Rex CLI not found; run dbx setup${N}"
+  fi
+  echo "$box"
+  echo "ssh:   ssh $box"
+  ((browser)) && echo "noVNC: https://$box.$(tailscale status --json | jq -r .MagicDNSSuffix)/"
+  return 0
+}
+
+# ---------------------------------------------------------------- delete
+cmd_delete() {
+  local input="" yes=0 box inv entry kind pid sid parent rex did
+  while (($#)); do
+    case "$1" in
+      -y|--yes) yes=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) input="$1"; shift ;;
+    esac
+  done
+  [[ -n "$input" ]] || die "usage: dbx delete <name> [-y]"
+  box="$(box_name "$input")" || exit 1
+  inv="$(inventory)"
+  entry="$(jq -c --arg n "$box" 'select(.name == $n)' <<<"$inv" | head -1)"
+  [[ -n "$entry" ]] || die "no devbox named $box (dbx list)"
+  kind="$(jq -r .kind <<<"$entry")" pid="$(jq -r .projectId <<<"$entry")"
+  sid="$(jq -r .serviceId <<<"$entry")" parent="$(jq -r '.parent // ""' <<<"$entry")"
+
+  if ((!yes)); then
+    if [[ $kind == template ]]; then ask "Delete $box (Railway project $(jq -r .project <<<"$entry"), everything in it)?" || die "cancelled"
+    else ask "Delete $box (spawned by $parent)?" || die "cancelled"; fi
+  fi
+
+  # Leave the tailnet first so the name is free right away (best effort).
+  if [[ "$(ts_state "$box")" == online ]]; then
+    with_timeout 20 ssh -n "${SSH_OPTS[@]}" "dev@$box" 'sudo tailscale logout' >/dev/null 2>&1 \
+      && info "logged $box out of the tailnet" || true
+  fi
+
+  if [[ $kind == template ]]; then
+    if [[ $(jq -s --arg p "$pid" '[.[] | select(.projectId == $p and .kind == "spawned")] | length' <<<"$inv") -gt 0 ]]; then
+      info "${Y}note: boxes spawned by $box live in the same project and are deleted with it${N}"
+    fi
+    # Interactive so the CLI can ask for a 2FA code if your account needs one.
+    rw delete --project "$pid" --yes </dev/tty \
+      || die "railway delete failed; delete it at https://railway.com/project/$pid/settings"
+  else
+    gql 'mutation($id: String!) { serviceDelete(id: $id) }' "$(jq -nc --arg id "$sid" '{id: $id}')" >/dev/null \
+      || die "couldn't delete service $box; from its parent run: ssh $parent rmbox ${box#devbox-}"
+  fi
+  info "deleted $box on Railway"
+
+  if rex="$(rex_cli)" && "$rex" hosts list --json 2>/dev/null | jq -e --arg l "$box" '.hosts[] | select((.host.label | ascii_downcase) == $l and .from == "home")' >/dev/null; then
+    "$rex" hosts remove "$box" >/dev/null 2>&1 && info "removed $box from Rex hosts" || true
+  fi
+  if ts_token >/dev/null && did="$(ts_device_id "$box")" && [[ -n "$did" ]]; then
+    ts_api DELETE "/device/$did" >/dev/null 2>&1 && info "removed $box from the tailnet" || true
+  fi
+}
+
+# ---------------------------------------------------------------- healthcheck
+FAILS=0 WARNS=0
+ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+bad()  { printf '  %s✗%s %s\n' "$R" "$N" "$*"; FAILS=$((FAILS + 1)); }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; WARNS=$((WARNS + 1)); }
+
+check_template() { # label code
+  local label=$1 code=$2 t
+  [[ -n "$code" ]] || { bad "$label template not configured"; return; }
+  t="$(gql 'query($c: String!) { template(code: $c) { name serializedConfig } }' "$(jq -nc --arg c "$code" '{c: $c}')")" \
+    || { bad "$label template $code not found"; return; }
+  local svc; svc="$(jq -c --arg repo "$DBX_IMAGE_REPO" '[.template.serializedConfig.services[] | select((.source.image // "") | startswith($repo + ":"))][0] // empty' <<<"$t")"
+  [[ -n "$svc" ]] || { bad "$label template $code doesn't deploy $DBX_IMAGE_REPO"; return; }
+  # Names of variables that are empty (values are never printed).
+  local empty; empty="$(jq -r '[(.variables // {}) | to_entries[] | select((.value.defaultValue // "") == "") | .key] | join(" ")' <<<"$svc")"
+  local need=""; for k in GH_TOKEN OPENROUTER_API_KEY TS_AUTHKEY_EPHEMERAL; do
+    jq -e --arg k "$k" '(.variables // {}) | has($k)' >/dev/null <<<"$svc" || need="$need $k"
+  done
+  if [[ -n "$need" ]]; then bad "$label template ($(jq -r .template.name <<<"$t")) is missing:$need"
+  elif [[ -n "$empty" ]]; then bad "$label template ($(jq -r .template.name <<<"$t")) has empty: $empty"
+  else ok "$label template $(jq -r .template.name <<<"$t") ($code): $(jq -r '.source.image' <<<"$svc"), keys filled in"; fi
+}
+
+cmd_healthcheck() {
+  FAILS=0 WARNS=0
+  local t missing="" st rex sshg acl
+  echo "${B}tools${N}"
+  for t in railway tailscale jq ssh curl osascript security column; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+  [[ -z "$missing" ]] && ok "railway, tailscale, jq, ssh, curl" || bad "missing:$missing"
+  if rex="$(rex_cli)"; then
+    if "$rex" hosts list --json >/dev/null 2>&1; then ok "Rex CLI works ($rex)"; else bad "Rex CLI can't reach its local server (is the Rex app running?)"; fi
+  else bad "Rex CLI not found (install the Rex app)"; fi
+
+  echo "${B}railway${N}"
+  if command -v railway >/dev/null 2>&1 && st="$(rw whoami 2>/dev/null)"; then ok "logged in: $(head -1 <<<"$st" | sed 's/^Logged in as //')"
+  else bad "Railway CLI not logged in"; fi
+  if ((FAILS == 0)); then check_template "base" "$DBX_TEMPLATE_BASE"; check_template "browser" "$DBX_TEMPLATE_BROWSER"; fi
+
+  echo "${B}tailscale${N}"
+  st="$(tailscale status --json 2>/dev/null || echo '{}')"
+  if [[ "$(jq -r '.BackendState // ""' <<<"$st")" == Running ]]; then ok "connected to $(jq -r '.CurrentTailnet.Name // "tailnet"' <<<"$st")"
+  else bad "Tailscale isn't running or logged in on this Mac"; fi
+  [[ "$(jq -r '.CurrentTailnet.MagicDNSEnabled // false' <<<"$st")" == true ]] && ok "MagicDNS on" || bad "MagicDNS is off (box names won't resolve)"
+
+  echo "${B}ssh${N}"
+  sshg="$(ssh -G devbox-dbx-probe 2>/dev/null || true)"
+  if grep -qx 'user dev' <<<"$sshg" && grep -qx 'userknownhostsfile /dev/null' <<<"$sshg" \
+     && grep -Eqx 'stricthostkeychecking (false|no)' <<<"$sshg"; then ok "~/.ssh/config has the devbox-* block"
+  else bad "~/.ssh/config lacks the devbox-* block (User dev, no host-key pinning)"; fi
+
+  echo "${B}tailscale API (optional)${N}"
+  if ! ts_token >/dev/null; then
+    warn "no API token: dbx can't clear stale devices or check your tailnet policy"
+  elif ! ts_api GET "/tailnet/-/devices" >/dev/null 2>&1; then
+    bad "the saved Tailscale API token is rejected (expired?)"
+  else
+    ok "API token works"
+    if acl="$(ts_api GET "/tailnet/-/acl" -H 'Accept: application/json' 2>/dev/null)"; then
+      jq -e '[.ssh[]? | select(.action == "accept" and (.dst | index("tag:devbox")) and ((.src | index("autogroup:member")) or (.src | index("autogroup:admin"))) and (.users | index("dev")))] | length > 0' >/dev/null <<<"$acl" \
+        && ok "policy: you can SSH to tag:devbox as dev" || bad "policy: no SSH rule from you to tag:devbox as dev"
+      jq -e '[.ssh[]? | select(.action == "accept" and (.src | index("tag:devbox")) and (.dst | index("tag:devbox")))] | length > 0' >/dev/null <<<"$acl" \
+        && ok "policy: boxes can SSH to each other" || warn "policy: boxes can't SSH to each other (spawned boxes unusable by agents)"
+    else
+      warn "token can't read the tailnet policy (needs policy-file read access); skipped policy checks"
+    fi
+  fi
+
+  echo
+  if ((FAILS)); then echo "${R}$FAILS problem(s).${N} Run: dbx setup"; return 1; fi
+  echo "${G}All good.${N}$( ((WARNS)) && echo " ($WARNS optional item(s))")"
+}
+
+# ---------------------------------------------------------------- setup
+SSH_BLOCK='# >>> dbx devboxes >>>
+# Railway devboxes on the tailnet. Tailscale already authenticates the box,
+# and recreated boxes reuse names with new host keys, so skip key pinning.
+Host devbox-*
+    User dev
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+    ServerAliveInterval 30
+# <<< dbx devboxes <<<'
+
+pick_template() { # kind(base|browser) -> code, chosen from the account's templates
+  local kind=$1 codes code img matches=""
+  codes="$(rw templates list --json 2>/dev/null | jq -r '.[] | [.code, .name] | @tsv')" || return 1
+  while IFS=$'\t' read -r code name; do
+    [[ -n "$code" ]] || continue
+    img="$(gql 'query($c: String!) { template(code: $c) { serializedConfig } }' "$(jq -nc --arg c "$code" '{c: $c}')" \
+           | jq -r '[.template.serializedConfig.services[].source.image // empty][0] // ""' 2>/dev/null || true)"
+    [[ "$img" == "$DBX_IMAGE_REPO:$kind" ]] && matches="$matches$code $name"$'\n'
+  done <<<"$codes"
+  matches="${matches%$'\n'}"
+  [[ -n "$matches" ]] || return 1
+  if [[ $(grep -c . <<<"$matches") -gt 1 ]]; then
+    info "several templates deploy :$kind:"; nl -w2 -s') ' <<<"$matches" >&2
+    local i; read -r -p "Which one? [1] " i </dev/tty; i="${i:-1}"
+    sed -n "${i}p" <<<"$matches" | cut -d' ' -f1
+  else
+    cut -d' ' -f1 <<<"$matches"
+  fi
+}
+
+cmd_setup() {
+  [[ -r /dev/tty ]] || die "dbx setup is interactive; run it in a terminal"
+  local missing="" t code st rex
+
+  echo "${B}1. tools${N}"
+  for t in railway tailscale jq; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+  if [[ -n "$missing" ]]; then
+    info "missing:$missing"
+    info "  brew install railway jq     # Railway CLI, jq"
+    info "  Tailscale: install the app from https://tailscale.com/download/mac and log in"
+    die "install those, then re-run dbx setup"
+  fi
+  echo "  ok"
+
+  echo "${B}2. Railway login${N}"
+  if rw whoami >/dev/null 2>&1; then echo "  already logged in"
+  else
+    info "  opening railway login (browser)..."
+    (cd "$TMPD" && railway login) </dev/tty || die "railway login failed"
+  fi
+
+  echo "${B}3. Tailscale on this Mac${N}"
+  until [[ "$(tailscale status --json 2>/dev/null | jq -r '.BackendState // ""')" == Running ]]; do
+    read -r -p "  Tailscale isn't connected. Open the Tailscale app, log in, then press Enter (or type q): " st </dev/tty
+    [[ "$st" == q ]] && die "Tailscale not connected"
+  done
+  echo "  connected"
+
+  echo "${B}4. devbox templates${N}"
+  if code="$(pick_template base)"; then DBX_TEMPLATE_BASE="$code"; echo "  base:    $code"
+  else info "  ${Y}no template deploys $DBX_IMAGE_REPO:base${N}"; fi
+  if code="$(pick_template browser)"; then DBX_TEMPLATE_BROWSER="$code"; echo "  browser: $code"
+  else info "  ${Y}no template deploys $DBX_IMAGE_REPO:browser${N}"; fi
+  DBX_WORKSPACE="$(rw templates list --json 2>/dev/null | jq -r --arg c "${DBX_TEMPLATE_BASE:-$DBX_TEMPLATE_BROWSER}" '.[] | select(.code == $c) | .workspaceId' | head -1)"
+
+  echo "${B}5. SSH config${N}"
+  if ssh -G devbox-dbx-probe 2>/dev/null | grep -qx 'userknownhostsfile /dev/null'; then echo "  already set"
+  else
+    printf '%s\n' "$SSH_BLOCK" | sed 's/^/    /'
+    if ask "  Add this to ~/.ssh/config?"; then
+      mkdir -p ~/.ssh && touch ~/.ssh/config && cp ~/.ssh/config ~/.ssh/config.dbx-backup
+      { printf '\n%s\n' "$SSH_BLOCK"; } >>~/.ssh/config
+      chmod 600 ~/.ssh/config
+      echo "  added (backup: ~/.ssh/config.dbx-backup)"
+    fi
+  fi
+
+  echo "${B}6. Rex${N}"
+  if rex="$(rex_cli)"; then DBX_REX="$rex"; echo "  found $rex"
+  else info "  ${Y}Rex CLI not found; install the Rex app, open it once, then re-run setup${N}"; fi
+
+  echo "${B}7. Tailscale API token (optional)${N}"
+  echo "  Lets dbx remove stale devices that hold a name, and check your tailnet policy."
+  if ts_token >/dev/null && ts_api GET "/tailnet/-/devices" >/dev/null 2>&1; then
+    echo "  saved token works"
+    ask "  Replace it?" && st=replace || st=keep
+  else
+    ts_token >/dev/null && echo "  ${Y}saved token no longer works${N}"
+    ask "  Add one now?" && st=replace || st=keep
+  fi
+  if [[ $st == replace ]]; then
+    echo "  Create one at https://login.tailscale.com/admin/settings/keys (Generate access token)."
+    echo "  It's stored in your login Keychain (service '$KC_SERVICE'); paste it at the prompt:"
+    security add-generic-password -U -s "$KC_SERVICE" -a "$KC_TS_ACCOUNT" -l "dbx Tailscale API token" -w </dev/tty \
+      || die "couldn't save the token to the Keychain"
+    if ts_api GET "/tailnet/-/devices" >/dev/null 2>&1; then echo "  token works"
+    else info "  ${Y}Tailscale rejected that token; removing it${N}"
+      security delete-generic-password -s "$KC_SERVICE" -a "$KC_TS_ACCOUNT" >/dev/null 2>&1 || true; fi
+  fi
+
+  save_config
+  echo "  settings saved to $CONF"
+  echo
+  cmd_healthcheck
+}
+
+# ---------------------------------------------------------------- main
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0   # sourced (tests): define functions only
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+case "${1:-}" in
+  list|ls)          shift; cmd_list "$@" ;;
+  create|new)       shift; cmd_create "$@" ;;
+  delete|rm)        shift; cmd_delete "$@" ;;
+  setup)            shift; cmd_setup "$@" ;;
+  healthcheck|doctor) shift; cmd_healthcheck "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac
