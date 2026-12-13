@@ -329,7 +329,7 @@ check_template() { # label code
 
 cmd_healthcheck() {
   FAILS=0 WARNS=0
-  local t missing="" st rex sshg acl
+  local t missing="" st rex acl
   echo "${B}tools${N}"
   for t in railway tailscale jq ssh curl osascript security column; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
   [[ -z "$missing" ]] && ok "railway, tailscale, jq, ssh, curl" || bad "missing:$missing"
@@ -349,9 +349,7 @@ cmd_healthcheck() {
   [[ "$(jq -r '.CurrentTailnet.MagicDNSEnabled // false' <<<"$st")" == true ]] && ok "MagicDNS on" || bad "MagicDNS is off (box names won't resolve)"
 
   echo "${B}ssh${N}"
-  sshg="$(ssh -G devbox-dbx-probe 2>/dev/null || true)"
-  if grep -qx 'user dev' <<<"$sshg" && grep -qx 'userknownhostsfile /dev/null' <<<"$sshg" \
-     && grep -Eqx 'stricthostkeychecking (false|no)' <<<"$sshg"; then ok "~/.ssh/config has the devbox-* block"
+  if ssh_config_ok; then ok "~/.ssh/config has the devbox-* block"
   else bad "~/.ssh/config lacks the devbox-* block (User dev, no host-key pinning)"; fi
 
   echo "${B}tailscale API (optional)${N}"
@@ -387,6 +385,67 @@ Host devbox-*
     LogLevel ERROR
     ServerAliveInterval 30
 # <<< dbx devboxes <<<'
+
+# Does ssh, as configured, treat devbox-* hosts the way dbx needs?
+SSH_CONFIG="${DBX_SSH_CONFIG:-$HOME/.ssh/config}"   # DBX_SSH_CONFIG: for testing on a scratch file
+ssh_config_ok() {
+  local g f=()
+  [[ -n "${DBX_SSH_CONFIG:-}" ]] && f=(-F "$DBX_SSH_CONFIG")
+  g="$(ssh ${f[@]+"${f[@]}"} -G devbox-dbx-probe 2>/dev/null)" || return 1
+  grep -qx 'user dev' <<<"$g" && grep -qx 'userknownhostsfile /dev/null' <<<"$g" \
+    && grep -Eqx 'stricthostkeychecking (false|no)' <<<"$g"
+}
+
+setup_ssh_config() {
+  local file="$SSH_CONFIG" backup="$SSH_CONFIG.dbx-backup" a tmp
+  if ssh_config_ok; then echo "  already set in $file: nothing to do"; return 0; fi
+  # The block is there but something earlier overrides it: leave the file alone.
+  if [[ -f "$file" ]] && grep -q '^# >>> dbx devboxes >>>' "$file"; then
+    echo "  the dbx block is already in $file: nothing added."
+    echo "  ${Y}but an entry ABOVE it overrides it (ssh uses the first value it finds), so ssh still"
+    echo "  doesn't apply it to devbox-* hosts. Move the block to the top of $file by hand.${N}"
+    return 0
+  fi
+
+  echo
+  if [[ -f "$file" ]]; then
+    echo "  dbx will add this block to the TOP of $file"
+    echo "  (at the top because ssh uses the first value it finds for each setting):"
+  else
+    echo "  dbx will create $file with this block:"
+  fi
+  echo
+  printf '%s\n' "$SSH_BLOCK" | sed 's/^/      /'
+  echo
+  echo "  Effects, only for hosts whose name starts with devbox- (all other hosts are unchanged):"
+  echo "    - User dev: 'ssh devbox-foo' logs in as dev without typing dev@."
+  echo "    - StrictHostKeyChecking no: no 'Are you sure you want to continue connecting?' prompt"
+  echo "      for each new box, so Rex and dbx can connect without you."
+  echo "    - UserKnownHostsFile /dev/null: box host keys aren't saved, so a box recreated under"
+  echo "      the same name (new host key) doesn't fail with 'REMOTE HOST IDENTIFICATION HAS CHANGED'."
+  echo "      Safe here: Tailscale already verifies which machine you reach and applies your tailnet policy."
+  echo "    - LogLevel ERROR: hides the 'Permanently added ... to known hosts' warning."
+  echo "    - ServerAliveInterval 30: keeps idle sessions from being dropped."
+  [[ -f "$file" ]] && echo "  Your current file is backed up first to $backup."
+  echo
+  read -r -p "  Type y to make this change (anything else skips it): " a </dev/tty
+  if [[ "$a" != y && "$a" != Y ]]; then
+    echo "  skipped; ssh to boxes will prompt about host keys, and healthcheck will flag this."
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$file")"
+  tmp="$(mktemp "$TMPD/sshconfig.XXXXXX")"
+  {
+    printf '%s\n\n' "$SSH_BLOCK"
+    [[ -f "$file" ]] && cat "$file"
+  } >"$tmp"
+  [[ -f "$file" ]] && cp -p "$file" "$backup"
+  cat "$tmp" >"$file"     # write through, so a symlinked config (dotfiles) stays a symlink
+  chmod 600 "$file" 2>/dev/null || true
+  if ssh_config_ok; then echo "  ${G}done${N}: $file updated$([[ -f "$backup" ]] && echo " (backup: $backup)")"
+  else echo "  ${Y}added, but ssh still doesn't apply it; check $file (e.g. an Include or Match block above it)${N}"; fi
+}
 
 pick_template() { # kind(base|browser) -> code, chosen from the account's templates
   local kind=$1 codes code img matches=""
@@ -444,16 +503,7 @@ cmd_setup() {
   DBX_WORKSPACE="$(rw templates list --json 2>/dev/null | jq -r --arg c "${DBX_TEMPLATE_BASE:-$DBX_TEMPLATE_BROWSER}" '.[] | select(.code == $c) | .workspaceId' | head -1)"
 
   echo "${B}5. SSH config${N}"
-  if ssh -G devbox-dbx-probe 2>/dev/null | grep -qx 'userknownhostsfile /dev/null'; then echo "  already set"
-  else
-    printf '%s\n' "$SSH_BLOCK" | sed 's/^/    /'
-    if ask "  Add this to ~/.ssh/config?"; then
-      mkdir -p ~/.ssh && touch ~/.ssh/config && cp ~/.ssh/config ~/.ssh/config.dbx-backup
-      { printf '\n%s\n' "$SSH_BLOCK"; } >>~/.ssh/config
-      chmod 600 ~/.ssh/config
-      echo "  added (backup: ~/.ssh/config.dbx-backup)"
-    fi
-  fi
+  setup_ssh_config
 
   echo "${B}6. Rex${N}"
   if rex="$(rex_cli)"; then DBX_REX="$rex"; echo "  found $rex"

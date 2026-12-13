@@ -31,10 +31,14 @@ dbx delete foo
 - **Unique names.** `dbx create` refuses a name that is already a box, a Railway
   project, or a tailnet device (online or offline), and asks for another.
   With a Tailscale API token it can remove a stale offline device holding the name.
-- **No per-box host setup.** `dbx setup` adds one `Host devbox-*` block to
-  `~/.ssh/config` (`User dev`, no host-key pinning: Tailscale already
-  authenticates the box, and a recreated box reuses its name with a new host
-  key). The Mac's Tailscale app resolves box names with MagicDNS, so no
+- **No per-box host setup.** `dbx setup` shows a `Host devbox-*` block, the
+  file it goes in and what each line does, and adds it to the **top** of
+  `~/.ssh/config` only if you type `y` (after backing the file up to
+  `~/.ssh/config.dbx-backup`). At the top, because ssh uses the first value it
+  finds, so an existing `Host *` can't override it. If the block is already
+  there, setup changes nothing. The block sets `User dev` and turns off
+  host-key pinning for `devbox-*` only: Tailscale already authenticates the
+  box, and a recreated box reuses its name with a new host key. The Mac's Tailscale app resolves box names with MagicDNS, so no
   `ProxyCommand` is needed. `dbx create` adds the box to Rex's hosts
   (`rex hosts add`) and `dbx delete` removes it.
 - **Where settings live.** Template codes etc.: `~/.config/dbx/config`. The
