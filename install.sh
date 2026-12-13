@@ -2,8 +2,8 @@
 # Install dbx on a Mac.
 #
 #   From a clone:   ./install.sh
-#   Without one:    gh api repos/raaidrt/dbx/contents/install.sh -H 'Accept: application/vnd.github.raw' | bash
-#                   (clones the repo with gh, since it's private)
+#   Without one:    curl -fsSL https://raw.githubusercontent.com/raaidrt/dbx/main/install.sh | bash
+#                   (clones the repo into ~/.local/share/dbx)
 #   Update:         run it again (pulls the clone it manages)
 #   Uninstall:      ./install.sh --uninstall
 #
@@ -57,9 +57,9 @@ elif [[ -d "$CLONE_DIR/.git" ]]; then
   src="$CLONE_DIR"
 else
   say "${B}cloning $REPO into $CLONE_DIR${N}"
-  command -v gh >/dev/null 2>&1 || die "the repo is private: install the GitHub CLI (brew install gh), run gh auth login, then retry"
+  command -v git >/dev/null 2>&1 || die "git is missing: run xcode-select --install, then retry"
   mkdir -p "$(dirname "$CLONE_DIR")"
-  gh repo clone "$REPO" "$CLONE_DIR" -- --quiet || die "gh repo clone failed (gh auth status?)"
+  git clone --quiet "https://github.com/$REPO.git" "$CLONE_DIR" || die "git clone https://github.com/$REPO failed"
   src="$CLONE_DIR"
 fi
 [[ -f "$src/dbx" ]] || die "no dbx script in $src"
