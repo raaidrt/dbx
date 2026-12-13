@@ -271,34 +271,76 @@ rex_save_host() {
   fi
 }
 
-# Open a Rex window on the box.
-# The Rex app's sidebar keeps its own host list, which only the app's
-# "Add Host" (globe) button changes: hosts saved with `rex hosts add` or
-# init.lua never show up there, and Rex's AppleScript can't add one. So:
-#   1. if you added the box in the app, open a session that runs on the box;
-#   2. otherwise open a session on this Mac whose first tab is `ssh <box>`,
-#      and say what to add in the app (copied to the clipboard).
+# The Rex app's sidebar keeps its own host list: `rex hosts add` and init.lua
+# hosts never show up there, and its AppleScript can't add one. What works:
+# the app's own "Add Remote Host" action (client.host.add, needs Settings >
+# General > Remote Control) opens its address box, and System Events types the
+# address (needs Accessibility for your terminal app; otherwise you paste it).
+rex_app_client() { # -> client id of the Rex app on this Mac
+  local rex; rex="$(rex_cli)" || return 1
+  "$rex" client ls --json 2>/dev/null | jq -r '[.clients[] | select(.info.kind == "app" and .principal.transport == "unix"
+    and .connection_state == "connected") | .client_id][0] // empty'
+}
+rex_app_hosts() { osascript -e 'tell application "Rex" to get name of every host' 2>/dev/null | tr ',' '\n' | sed 's/^ *//'; }
+rex_app_label() { # box -> the label the Rex app uses for it, if it knows it
+  local h; h="$(rex_app_hosts)"
+  local l; for l in "$1" "dev@$1" "http://$1:$REX_PORT"; do grep -qxF "$l" <<<"$h" && { printf '%s' "$l"; return 0; }; done
+  return 1
+}
+rex_app_session() { # label box -> open a session on that app host
+  osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
+    -e 'new session named (item 2 of argv) on (item 1 of argv)' -e 'end tell' -e 'end run' "$1" "$2" 2>&1
+}
+rex_app_add_host() { # box -> add it to the Rex app's sidebar via the app's own Add Host box
+  local box=$1 url="http://$1:$REX_PORT" rex client err i
+  rex="$(rex_cli)" || return 1
+  client="$(rex_app_client)" || true
+  [[ -n "$client" ]] || { info "${Y}the Rex app isn't running${N}"; return 1; }
+  osascript -e 'tell application "Rex" to activate' >/dev/null 2>&1 || true
+  sleep 0.4
+  if ! err="$("$rex" "do" -C "$client" --timeout 10s client.host.add 2>&1)"; then
+    info "${Y}Rex won't take actions from dbx: ${err#Error: }${N}"
+    info "${Y}  turn on Rex > Settings > General > Remote Control, then: dbx rex ${box#devbox-}${N}"
+    return 1
+  fi
+  sleep 0.8
+  printf '%s' "$url" | pbcopy 2>/dev/null || true
+  if err="$(osascript -e 'on run argv' -e 'tell application "System Events"' \
+              -e 'set fp to name of first application process whose frontmost is true' \
+              -e 'if fp is not "Rex" then error ("frontmost is " & fp)' \
+              -e 'keystroke (item 1 of argv)' -e 'delay 0.5' -e 'key code 36' -e 'end tell' -e 'end run' "$url" 2>&1)"; then
+    i=20   # typed it: give the app a few seconds
+  else
+    info "${Y}Rex's Add Host box is open: press Cmd-V, then Return (the address is on your clipboard).${N}"
+    [[ "$err" == *"not allowed to send keystrokes"* ]] \
+      && info "${D}(to skip this step, allow your terminal app in System Settings > Privacy & Security > Accessibility)${N}"
+    i=120  # waiting on you: up to a minute
+  fi
+  while ((i-- > 0)); do rex_app_label "$box" >/dev/null && return 0; sleep 0.5; done
+  info "${Y}$box didn't show up in Rex's hosts${N}"
+  return 1
+}
+
+# Open a Rex window on the box: a session that runs on the box's own Rex
+# (survives your Mac sleeping), adding the box to the Rex app first if needed.
+# Falls back to a session on this Mac whose first tab is `ssh <box>`.
 rex_open() {
-  local box=$1 label err url="http://$1:$REX_PORT"
-  for label in "$box" "dev@$box" "$url"; do
-    if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
-                -e 'new session named (item 1 of argv) on (item 2 of argv)' -e 'end tell' -e 'end run' \
-                "$box" "$label" 2>&1)"; then
-      info "opened a Rex session on $box (it runs on the box)"; return 0
-    fi
-    [[ "$err" == *"doesn't have that host"* ]] || break   # a real error: stop trying
-  done
-  if [[ "$err" == *"doesn't have that host"* ]] && err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
-                -e 'new session named (item 1 of argv) running ("ssh " & (item 1 of argv))' -e 'end tell' -e 'end run' \
-                "$box" 2>&1)"; then
-    info "opened a Rex session on this Mac, ssh'd into $box"
+  local box=$1 label err
+  if ! label="$(rex_app_label "$box")"; then
     if rex_reachable "$box"; then
-      printf '%s' "$url" | pbcopy 2>/dev/null || true
-      info "${Y}For sessions that run on the box (they survive your Mac sleeping), add it to Rex once:${N}"
-      info "${Y}  Rex sidebar > globe button (Add Host) > paste: $url   (copied to your clipboard)${N}"
+      rex_app_add_host "$box" && label="$(rex_app_label "$box")"
     else
-      info "${D}($box's Rex isn't reachable on :$REX_PORT yet; boxes built before railway-devbox d0ed811 need a redeploy)${N}"
+      info "${D}$box's Rex isn't reachable on :$REX_PORT (boxes built before railway-devbox d0ed811 need a redeploy)${N}"
     fi
+  fi
+  if [[ -n "${label:-}" ]]; then
+    if err="$(rex_app_session "$label" "$box")"; then info "opened a Rex session on $box (it runs on the box)"; return 0; fi
+    info "${Y}couldn't open a session on $box in Rex: $err${N}"
+  fi
+  if err="$(osascript -e 'on run argv' -e 'tell application "Rex"' -e 'activate' \
+              -e 'new session named (item 1 of argv) running ("ssh " & (item 1 of argv))' -e 'end tell' -e 'end run' \
+              "$box" 2>&1)"; then
+    info "opened a Rex session on this Mac, ssh'd into $box"
     return 0
   fi
   info "${Y}couldn't open Rex: $err${N}"
@@ -580,6 +622,10 @@ cmd_setup() {
 
   echo "${B}6. Rex${N}"
   if rex="$(rex_cli)"; then DBX_REX="$rex"; echo "  found $rex"
+    echo "  So dbx can add each new box to Rex's sidebar by itself:"
+    echo "    - Rex > Settings > General > Remote Control: on (lets dbx open Rex's Add Host box)"
+    echo "    - optional: System Settings > Privacy & Security > Accessibility: your terminal app"
+    echo "      (lets dbx type the box's address into that box; without it you press Cmd-V, Return)"
   else info "  ${Y}Rex CLI not found; install the Rex app, open it once, then re-run setup${N}"; fi
 
   echo "${B}7. Tailscale API token (optional)${N}"

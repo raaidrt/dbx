@@ -21,3 +21,7 @@ dbx create foo [--browser]   # box "devbox-foo", opens a Rex session when ready
 dbx rex foo                  # open a Rex window on devbox-foo
 dbx delete foo
 ```
+
+For `dbx` to add new boxes to Rex's sidebar by itself, turn on Rex > Settings >
+General > Remote Control, and allow your terminal app under System Settings >
+Privacy & Security > Accessibility (without that, you press Cmd-V, Return).
